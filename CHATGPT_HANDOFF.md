@@ -77,9 +77,9 @@ calendar. Other-runner entries appear separately under **Other Runners (Games I
 Run)**. Generated calendar feeds read Firestore submissions, not another
 browser's local storage.
 
-If the form's success redirect does not work, open `/calendar/` manually. The
-current submit script redirects to `calendar.html`, but this checkout contains
-the calendar at `calendar/index.html`.
+After a shared save, the form redirects to `/calendar/`. A local-only save stays
+on the submission page and does not publish. Verify from a signed-out browser
+before resubmitting or reporting a run as public.
 
 To add/edit a base marathon event that is not an owner submission, edit
 `js/events.js`. Preserve the existing schema, keep event/run dates as ISO-8601
@@ -225,8 +225,6 @@ front-end changes.
   and will not feed to the public site or generated feeds for other visitors.
 - `/submit/` VOD entries currently go into `vodSubmissions`; the Previous Runs
   page's **Add/Edit VOD** uses a separate override path.
-- The submit page redirects to `calendar.html`, but the checked-in calendar
-  route is `/calendar/`.
 - Calendar feed contents and Discord scheduled events are automated. Check
   workflow run logs before diagnosing a stale feed or missing Discord event.
 - Source code, published Firebase content, and the live site can differ.
