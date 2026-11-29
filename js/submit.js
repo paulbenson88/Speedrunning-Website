@@ -511,10 +511,7 @@
       saveLocalRunSubmission(payload);
 
       if (!db) {
-        setFeedback(runFeedback, "Saved locally. Firebase is not configured/available yet.", "success");
-        setTimeout(() => {
-          window.location.href = "calendar.html";
-        }, 600);
+        setFeedback(runFeedback, "Saved on this browser only. The public calendar was not updated.", "error");
         return;
       }
 
@@ -523,13 +520,10 @@
         setFeedback(runFeedback, "Submitted successfully. Thanks!", "success");
         runForm.reset();
         setTimeout(() => {
-          window.location.href = "calendar.html";
+          window.location.assign("../calendar/");
         }, 600);
       } catch {
-        setFeedback(runFeedback, "Saved locally, but Firebase submission failed. Check rules/config and try again.", "error");
-        setTimeout(() => {
-          window.location.href = "calendar.html";
-        }, 900);
+        setFeedback(runFeedback, "Saved on this browser only. The public calendar was not updated. Check the connection and verify the calendar before retrying.", "error");
       }
     });
   }

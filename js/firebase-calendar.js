@@ -32,6 +32,13 @@
     return ((+m[1] || 0) * 3600 + (+m[2] || 0) * 60 + (+m[3] || 0)) * 1000;
   }
 
+  // events.js exposes a classic-script lexical binding, not a window property.
+  function marathonEvents() {
+    return typeof MARATHON_EVENTS !== "undefined" && Array.isArray(MARATHON_EVENTS)
+      ? MARATHON_EVENTS
+      : null;
+  }
+
   function normalizeRun(raw, source) {
     if (!raw) return null;
     if (String(raw.submissionType || "").toLowerCase() === "vod-override") return null;
@@ -41,11 +48,11 @@
     const categoryName = String(raw.categoryName || "Any%").trim();
     const runnerName = String(raw.runnerName || "Unknown Runner").trim();
 
-    const runDateIso = raw.runDateUtcIso
-      ? String(raw.runDateUtcIso)
-      : (raw.runDateLocal ? new Date(String(raw.runDateLocal)).toISOString() : "");
-
-    if (!runDateIso) return null;
+    const rawDate = raw.runDateUtcIso || raw.runDateLocal;
+    if (!rawDate) return null;
+    const date = new Date(String(rawDate));
+    if (Number.isNaN(date.getTime())) return null;
+    const runDateIso = date.toISOString();
 
     const estimateMinutes = Number(raw.estimateMinutes || 35);
     const estimateIso = toIsoDuration(estimateMinutes);
@@ -123,7 +130,7 @@
   }
 
   function buildSeedFromEventRun(evIdx, runIdx) {
-    const ev = (window.MARATHON_EVENTS || [])[Number(evIdx)];
+    const ev = (marathonEvents() || [])[Number(evIdx)];
     if (!ev) return null;
     const run = (ev.runs || [])[Number(runIdx)];
     if (!run) return null;
@@ -189,28 +196,62 @@
     }
   }
 
+  async function loadPublicFirestoreSubmissions(cfg) {
+    // A public, one-shot read avoids the SDK's streaming transport here.
+    // Firestore still enforces its existing rules; owner edits still use the SDK.
+    const project = encodeURIComponent(cfg.projectId);
+    const url = new URL(`https://firestore.googleapis.com/v1/projects/${project}/databases/(default)/documents/runSubmissions`);
+    url.searchParams.set("key", cfg.apiKey);
+    url.searchParams.set("pageSize", "100");
+    for (const field of [
+      "submissionType", "submissionKey", "runnerType", "runnerName", "eventName",
+      "gameName", "categoryName", "runDateUtcIso", "runDateLocal",
+      "estimateMinutes", "scheduleUrl", "streamUrl"
+    ]) url.searchParams.append("mask.fieldPaths", field);
+
+    const runs = [];
+    let nextPage;
+    do {
+      if (nextPage) url.searchParams.set("pageToken", nextPage);
+      const response = await fetch(url, { cache: "no-store" });
+      if (!response.ok) throw new Error(`Calendar submissions returned HTTP ${response.status}`);
+      const page = await response.json();
+      for (const doc of page.documents || []) {
+        const raw = Object.fromEntries(Object.entries(doc.fields || {}).map(([name, value]) => [
+          name, value.stringValue ?? value.integerValue ?? value.doubleValue
+        ]));
+        const run = normalizeRun(raw, "firebase");
+        if (run) runs.push(run);
+      }
+      nextPage = page.nextPageToken;
+    } while (nextPage);
+    return runs;
+  }
+
   async function loadFirestoreSubmissions() {
+    const cfg = window.FIREBASE_CONFIG || {};
+    if (!cfg.apiKey || !cfg.projectId) return [];
+
     try {
-      if (!window.firebase) return [];
-      const cfg = window.FIREBASE_CONFIG || {};
-      if (!cfg.apiKey || !cfg.projectId || !cfg.appId) return [];
+      return await loadPublicFirestoreSubmissions(cfg);
+    } catch (err) {
+      console.warn("Public calendar submission read failed; trying the SDK.", err);
+    }
 
+    try {
+      if (!window.firebase || !cfg.appId) return [];
       const app = firebase.apps.length ? firebase.app() : firebase.initializeApp(cfg);
-      const db = app.firestore();
-      const snap = await db.collection("runSubmissions").get();
-
-      return snap.docs
-        .map((doc) => normalizeRun(doc.data(), "firebase"))
-        .filter(Boolean);
+      const snap = await app.firestore().collection("runSubmissions").get();
+      return snap.docs.map((doc) => normalizeRun(doc.data(), "firebase")).filter(Boolean);
     } catch (err) {
       console.warn("Could not load Firestore submissions.", err);
       return [];
     }
   }
 
-  function existingRunKeys() {
+  function existingRunKeys(events) {
     const keys = new Set();
-    for (const ev of (window.MARATHON_EVENTS || [])) {
+    for (const ev of events) {
       for (const run of (ev.runs || [])) {
         const k = `${ev.name}|${run.game}|${run.category}|${String(run.runner || "")}|${new Date(run.date).toISOString()}`;
         keys.add(k);
@@ -220,15 +261,16 @@
   }
 
   function injectSubmissionsIntoMarathons(submissions) {
-    if (!Array.isArray(window.MARATHON_EVENTS)) return;
+    const events = marathonEvents();
+    if (!events) return;
 
-    const keySet = existingRunKeys();
+    const keySet = existingRunKeys(events);
 
     submissions.forEach((s) => {
       const dedupeKey = `${s.eventName}|${s.gameName}|${s.categoryName}|${s.runnerName}|${new Date(s.runDateIso).toISOString()}`;
       if (keySet.has(dedupeKey)) {
         // Backfill missing twitch/url on the existing marathon entry from the submission.
-        const existing = window.MARATHON_EVENTS.find((ev) => ev.name === s.eventName);
+        const existing = events.find((ev) => ev.name === s.eventName);
         if (existing) {
           if (!existing.twitch && s.streamUrl) existing.twitch = parseTwitchChannel(s.streamUrl);
           if (!existing.url && s.scheduleUrl) existing.url = s.scheduleUrl;
@@ -263,7 +305,7 @@
         ]
       };
 
-      window.MARATHON_EVENTS.push(ev);
+      events.push(ev);
       keySet.add(dedupeKey);
     });
   }
