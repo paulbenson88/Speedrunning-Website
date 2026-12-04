@@ -39,7 +39,7 @@
       : null;
   }
 
-  function normalizeRun(raw, source) {
+  function normalizeRun(raw, source, documentId = "") {
     if (!raw) return null;
     if (String(raw.submissionType || "").toLowerCase() === "vod-override") return null;
 
@@ -59,6 +59,8 @@
 
     return {
       source,
+      documentId,
+      updatedAt: Date.parse(String(raw.updatedAtIso || raw.submittedAtIso || "")) || 0,
       runnerType: String(raw.runnerType || "my-run"),
       submissionKey: String(raw.submissionKey || ""),
       eventName,
@@ -206,7 +208,7 @@
     for (const field of [
       "submissionType", "submissionKey", "runnerType", "runnerName", "eventName",
       "gameName", "categoryName", "runDateUtcIso", "runDateLocal",
-      "estimateMinutes", "scheduleUrl", "streamUrl"
+      "estimateMinutes", "scheduleUrl", "streamUrl", "updatedAtIso", "submittedAtIso"
     ]) url.searchParams.append("mask.fieldPaths", field);
 
     const runs = [];
@@ -220,7 +222,7 @@
         const raw = Object.fromEntries(Object.entries(doc.fields || {}).map(([name, value]) => [
           name, value.stringValue ?? value.integerValue ?? value.doubleValue
         ]));
-        const run = normalizeRun(raw, "firebase");
+        const run = normalizeRun(raw, "firebase", String(doc.name || "").split("/").pop());
         if (run) runs.push(run);
       }
       nextPage = page.nextPageToken;
@@ -242,7 +244,7 @@
       if (!window.firebase || !cfg.appId) return [];
       const app = firebase.apps.length ? firebase.app() : firebase.initializeApp(cfg);
       const snap = await app.firestore().collection("runSubmissions").get();
-      return snap.docs.map((doc) => normalizeRun(doc.data(), "firebase")).filter(Boolean);
+      return snap.docs.map((doc) => normalizeRun(doc.data(), "firebase", doc.id)).filter(Boolean);
     } catch (err) {
       console.warn("Could not load Firestore submissions.", err);
       return [];
@@ -599,7 +601,14 @@
       });
     }
 
-    const seed = item || buildSeedFromEventRun(evIdx, runIdx);
+    const remote = submissionLookup.get(localKey);
+    const shared = remote?.source === "firebase" ? remote : null;
+    const seed = shared ? {
+      ...shared,
+      runDateLocal: toLocalInputValue(shared.runDateIso),
+      runDateUtcIso: shared.runDateIso,
+      estimateMinutes: estimateMinutesFromIso(shared.estimateIso)
+    } : item || buildSeedFromEventRun(evIdx, runIdx);
     if (!seed) {
       alert("Could not find editable data for this run.");
       return;
@@ -638,7 +647,7 @@
     scheduleEl2.value = scheduleEl.value;
     streamEl2.value = streamEl.value;
 
-    newForm.addEventListener("submit", (event) => {
+    newForm.addEventListener("submit", async (event) => {
       event.preventDefault();
 
       const localRunTime = String(dateEl2.value || "").trim();
@@ -647,7 +656,7 @@
         ? String(seed.runDateUtcIso || seed.runDateIso || "")
         : localDate.toISOString();
 
-      upsertLocalSubmission(submissionKey, localKey, seed, {
+      const updates = {
         runnerName: String(runnerEl2.value || "").trim(),
         gameName: String(gameEl2.value || "").trim(),
         categoryName: String(categoryEl2.value || "").trim(),
@@ -655,7 +664,24 @@
         runDateUtcIso: utcIso,
         scheduleUrl: String(scheduleEl2.value || "").trim(),
         streamUrl: String(streamEl2.value || "").trim()
-      });
+      };
+
+      const saveButton = newForm.querySelector('[type="submit"]');
+      saveButton.disabled = true;
+      if (shared) {
+        try {
+          if (!shared.documentId || !window.firebase) throw new Error("Could not identify shared submission.");
+          await firebase.app().firestore().collection("runSubmissions").doc(shared.documentId).update({
+            ...updates,
+            updatedAtIso: new Date().toISOString()
+          });
+        } catch (error) {
+          alert("Could not save shared submission: " + error.message);
+          saveButton.disabled = false;
+          return;
+        }
+      }
+      upsertLocalSubmission(submissionKey, localKey, seed, updates);
 
       modal.classList.add("hidden");
       window.location.reload();
@@ -670,12 +696,16 @@
 
     const merged = new Map();
     [...local, ...remote].forEach((item) => {
-      if (!merged.has(item.key) || item.source === "firebase") {
-        merged.set(item.key, item);
+      const key = item.submissionKey ? "submission:" + item.submissionKey : item.key;
+      const previous = merged.get(key);
+      if (!previous || (item.source === "firebase" &&
+          (previous.source !== "firebase" || item.updatedAt >= previous.updatedAt))) {
+        merged.set(key, item);
       }
     });
 
     const allSubmissions = Array.from(merged.values());
+    allSubmissions.forEach((item) => submissionLookup.set(item.key, item));
     const myRuns = allSubmissions.filter((s) => s.runnerType !== "other-runner");
     const otherRuns = allSubmissions.filter((s) => s.runnerType === "other-runner");
 
