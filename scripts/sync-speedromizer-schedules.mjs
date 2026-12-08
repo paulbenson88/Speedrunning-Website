@@ -33,7 +33,6 @@ export function parseSchedule(html) {
     const start = body.match(/<time\b[^>]*class="[^"]*\bgrid-time-sched-start\b[^"]*"[^>]*datetime="([^"]+)"/i)?.[1];
     const end = body.match(/<time\b[^>]*class="[^"]*\bgrid-time-sched-end\b[^"]*"[^>]*datetime="([^"]+)"/i)?.[1];
     const runners = [...body.matchAll(/<li\b[^>]*class="[^"]*\btalent-plate\b[^"]*"[^>]*>([\s\S]*?)<\/li>/gi)]
-      .filter(([, plate]) => /<small\b[^>]*class="[^"]*\btalent-role-inner\b[^"]*"[^>]*>\s*(Student|Runner)\b/i.test(plate))
       .map(([, plate]) => decode(plate.match(/<div\b[^>]*class="[^"]*\btalent-top\b[^"]*"[^>]*title="([^"]+)"/i)?.[1]));
     const startMs = Date.parse(start);
     const endMs = Date.parse(end);
@@ -90,13 +89,45 @@ async function main() {
   const snapshot = await db.collection("runSubmissions").get();
   const now = Date.now();
   const submissions = snapshot.docs.filter(doc => activeSubmission(doc.data(), now));
-  if (!submissions.length) {
-    console.log("No upcoming Speedromizer submissions.");
-    return;
-  }
   const response = await fetch(SCHEDULE_URL, { signal: AbortSignal.timeout(20000) });
   if (!response.ok) throw new Error(`Speedromizer schedule returned HTTP ${response.status}`);
   const schedule = parseSchedule(await response.text());
+  // Discover every appearance across all days, including interviews and commentary.
+  for (const run of schedule.runs) {
+    if (!run.runners.some(name => normalize(name) === "pbb8") ||
+        Date.parse(run.dateIso) + run.estimateMinutes * 60000 <= now) continue;
+    const existing = snapshot.docs.filter(doc => {
+      const raw = doc.data();
+      return normalize(raw.runnerName) === "pbb8" && raw.runnerType !== "other-runner"
+        && (String(raw.speedromizerRunId || "") === run.id &&
+            normalize(raw.eventName) === normalize(schedule.eventName) ||
+            findMatch(raw, schedule)?.id === run.id);
+    });
+    if (existing.length) continue;
+    const stableKey = "speedromizer-" + normalize(schedule.eventName).replace(/[^a-z0-9]+/g, "-") + "-" + run.id;
+    const ref = db.collection("runSubmissions").doc(stableKey);
+    await db.runTransaction(async tx => {
+      if ((await tx.get(ref)).exists) return;
+      tx.create(ref, {
+        submissionKey: stableKey,
+        speedromizerRunId: run.id,
+        runnerType: "my-run",
+        runnerName: "pbb8",
+        eventName: schedule.eventName,
+        gameName: run.game,
+        categoryName: run.category,
+        runDateUtcIso: run.dateIso,
+        runDateLocal: chicagoLocal(run.dateIso),
+        estimateMinutes: run.estimateMinutes,
+        scheduleUrl: SCHEDULE_URL,
+        streamUrl: "https://twitch.tv/speedromizer",
+        status: "new",
+        submittedAtIso: new Date().toISOString(),
+        updatedAtIso: new Date().toISOString()
+      });
+    });
+    console.log("Discovered appearance: " + run.game);
+  }
   for (const doc of submissions) {
     await db.runTransaction(async tx => {
       const current = await tx.get(doc.ref);
